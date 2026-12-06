@@ -32,6 +32,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from qa_taxonomy import ANGLES, CAUSAL_ANGLES, DIRECTIONS
+
 ALLOWED_STEPS = {
     "step1_direct",
     "step1_indirect",
@@ -103,8 +105,56 @@ def find_leakage(text: str, forbidden_tokens: list[str]) -> list[str]:
     return hits
 
 
-def format_qa_record(r: dict) -> dict:
+def compute_question_metrics(records: list[dict]) -> dict:
+    """Coverage of the question-writing extension (angle / direction / fact_id)."""
+    angle_counts = Counter(r["angle"] for r in records if r.get("angle"))
+    direction_counts = Counter(r["direction"] for r in records if r.get("direction"))
+    facts: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for r in records:
+        if r.get("fact_id") and r.get("angle") and r.get("direction"):
+            facts[r["fact_id"]].add((r["angle"], r["direction"]))
+    multi = sum(1 for slots in facts.values() if len(slots) >= 2)
+    causal_facts = {r["fact_id"] for r in records if r.get("causal") is True and r.get("fact_id")}
+    reversed_facts = {
+        r["fact_id"] for r in records
+        if r.get("fact_id") and r.get("direction") == "reverse" and r.get("angle") in CAUSAL_ANGLES
+    }
+    covered_causal = len(causal_facts & reversed_facts)
+    reverse_causal = sum(1 for r in records if r.get("direction") == "reverse" and r.get("angle") in CAUSAL_ANGLES)
+    tagged = sum(1 for r in records if r.get("angle") and r.get("direction"))
+    cross = [r for r in records if r.get("step") in ("step5_converging", "step5_parallel")]
+    cited = Counter(min(len(set(r.get("chunk_ids") or [])), 4) for r in cross)
     return {
+        "step5_pairs": len(cross),
+        "step5_share": round(len(cross) / len(records), 4) if records else 0.0,
+        "step5_chunks_cited": {("4+" if k == 4 else str(k)): v for k, v in sorted(cited.items())},
+        "step5_reverse_pairs": sum(1 for r in cross if r.get("direction") == "reverse"),
+        "pairs_tagged": tagged,
+        "pairs_total": len(records),
+        "angle_counts": dict(angle_counts),
+        "direction_counts": dict(direction_counts),
+        "facts_total": len(facts),
+        "facts_with_multiple_angles": multi,
+        "multi_angle_fact_ratio": round(multi / len(facts), 4) if facts else 0.0,
+        "reverse_causal_pairs": reverse_causal,
+        "causal_facts": len(causal_facts),
+        "causal_facts_with_reverse": covered_causal,
+        "reverse_causal_coverage": round(covered_causal / len(causal_facts), 4) if causal_facts else None,
+    }
+
+
+def load_question_options(run_dir: Path) -> dict:
+    path = run_dir / "requirements.json"
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig")).get("questions", {}) or {}
+    except (ValueError, OSError):
+        return {}
+
+
+def format_qa_record(r: dict) -> dict:
+    rec = {
         "id": r["id"],
         "question": r["question"].strip(),
         "answer": r["answer"].strip(),
@@ -116,6 +166,10 @@ def format_qa_record(r: dict) -> dict:
         "entities": r.get("entities", []),
         "relation_type": r.get("relation_type"),
     }
+    for key in ("fact_id", "angle", "direction", "causal"):
+        if r.get(key) is not None:
+            rec[key] = r[key]
+    return rec
 
 
 def format_sft_record(rec: dict, system_prompt: str) -> dict:
@@ -377,6 +431,18 @@ def main() -> None:
         default="",
         help="Comma-separated filenames exempted from leakage detection (e.g. pyproject.toml)",
     )
+    parser.add_argument(
+        "--min-multi-angle-ratio",
+        type=float,
+        default=0.2,
+        help="With questions.multi_angle enabled, warn when fewer than this fraction of facts have >= 2 angles (default 0.2)",
+    )
+    parser.add_argument(
+        "--min-reverse-causal-coverage",
+        type=float,
+        default=0.8,
+        help="With questions.reverse_causal enabled and >= 3 causal facts, warn below this share of causal facts having a reverse causal pair (default 0.8)",
+    )
     parser.add_argument("--allow-warnings", action="store_true", help="Exit 0 even when soft warnings are present")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for shuffling & val split (default: 42)")
     parser.add_argument("--no-shuffle", action="store_true", help="Disable deterministic shuffling of exported splits")
@@ -445,6 +511,7 @@ def main() -> None:
     covered_chunks: set[str] = set()
     covered_docs: set[str] = set()
     step5_groups_covered: set[str] = set()
+    seen_fact_slots: set[tuple[str, str, str]] = set()
 
     for idx, rec in enumerate(all_records):
         rec_id = rec.get("id")
@@ -485,6 +552,19 @@ def main() -> None:
             record_invalid = True
         if rel_type not in ALLOWED_RELATION_TYPES:
             errors.append(f"{rec_id}: invalid relation_type '{rel_type}'")
+            record_invalid = True
+        angle, direction, fact_id = rec.get("angle"), rec.get("direction"), rec.get("fact_id")
+        if angle is not None and angle not in ANGLES:
+            errors.append(f"{rec_id}: invalid angle '{angle}' (allowed: {', '.join(ANGLES)})")
+            record_invalid = True
+        if direction is not None and direction not in DIRECTIONS:
+            errors.append(f"{rec_id}: invalid direction '{direction}' (allowed: {', '.join(DIRECTIONS)})")
+            record_invalid = True
+        if rec.get("causal") is not None and not isinstance(rec.get("causal"), bool):
+            errors.append(f"{rec_id}: 'causal' must be a boolean when present")
+            record_invalid = True
+        if fact_id is not None and not (isinstance(fact_id, str) and fact_id.strip()):
+            errors.append(f"{rec_id}: 'fact_id' must be a non-empty string when present")
             record_invalid = True
 
         if record_invalid:
@@ -534,6 +614,12 @@ def main() -> None:
         seen_keys.add(key)
         question_to_answers[norm_q].add(norm_a)
 
+        if isinstance(fact_id, str) and angle is not None and direction is not None:
+            slot = (fact_id, angle, direction)
+            if slot in seen_fact_slots:
+                warnings.append(f"{rec_id}: fact '{fact_id}' already has a pair with angle '{angle}' / direction '{direction}' (paraphrase?)")
+            seen_fact_slots.add(slot)
+
         valid_records.append(rec)
         step_counts[step] += 1
         if step == "step3_verified" and rec.get("origin_step"):
@@ -545,20 +631,47 @@ def main() -> None:
     for cq in conflicting_q[:20]:
         warnings.append(f"Conflicting answers for identical question: '{cq[:80]}'")
 
-    multi_chunk_groups = [g for g in groups if len(g.get("chunk_ids", [])) >= 2]
+    # Bridge groups (kind == "bridge") are optional: an empty Step 5 shard there is legitimate.
+    multi_chunk_groups = [
+        g for g in groups if len(g.get("chunk_ids", [])) >= 2 and g.get("kind") != "bridge"
+    ]
     for g in groups:
         if len(g.get("chunk_ids", [])) > 12:
             warnings.append(f"Group {g['group_id']} exceeds cap C<=12 ({len(g['chunk_ids'])} chunks)")
     missing_step5_groups = [
         g["group_id"] for g in multi_chunk_groups if g["group_id"] not in step5_groups_covered
     ]
-    if missing_step5_groups and not args.allow_missing_step5:
+    if missing_step5_groups and (run_dir / "step5_units.json").exists():
+        # Unit-based Step 5: merge_shards already verified every unit shard; a group may legitimately yield 0 pairs.
+        warnings.append(f"Step 5 produced no pairs for {len(missing_step5_groups)} group(s): {', '.join(missing_step5_groups[:10])}")
+    elif missing_step5_groups and not args.allow_missing_step5:
         errors.append(
             f"Mandatory Step 5 missing for {len(missing_step5_groups)} multi-chunk group(s): "
             f"{', '.join(missing_step5_groups[:10])}"
         )
 
     non_abstention = [r for r in valid_records if r["step"] != "abstention"]
+    question_metrics = compute_question_metrics(non_abstention)
+    question_opts = load_question_options(run_dir)
+    if question_opts.get("reverse_causal") and non_abstention and question_metrics["reverse_causal_pairs"] == 0:
+        warnings.append("questions.reverse_causal is enabled but no reverse-causal pair (direction=reverse, angle in cause/consequence/condition) exists")
+    if (
+        question_opts.get("reverse_causal")
+        and question_metrics["causal_facts"] >= 3
+        and question_metrics["reverse_causal_coverage"] < args.min_reverse_causal_coverage
+    ):
+        warnings.append(
+            f"only {question_metrics['reverse_causal_coverage']:.0%} of causal facts "
+            f"({question_metrics['causal_facts_with_reverse']}/{question_metrics['causal_facts']}) have a reverse causal pair "
+            f"(minimum {args.min_reverse_causal_coverage:.0%})"
+        )
+    if question_opts.get("multi_angle") and question_metrics["facts_total"] >= 5 and (
+        question_metrics["multi_angle_fact_ratio"] < args.min_multi_angle_ratio
+    ):
+        warnings.append(
+            f"questions.multi_angle is enabled but only {question_metrics['multi_angle_fact_ratio']:.0%} of facts have >= 2 angles "
+            f"(minimum {args.min_multi_angle_ratio:.0%})"
+        )
     combined_bytes = "\n".join(
         f"{r['question']}\n{r['answer']}" for r in non_abstention
     ).encode("utf-8")
@@ -589,6 +702,7 @@ def main() -> None:
             "step5_groups_covered": len(step5_groups_covered),
             "step5_groups_required": len(multi_chunk_groups),
         },
+        "question_metrics": question_metrics,
         "abstention_ratio": abstention_ratio,
         "gzip_compression_ratio_non_abstention": compression_ratio,
         "recommended_sft_epochs_heuristic": 2 if compression_ratio >= 4.5 else 3,
@@ -634,6 +748,16 @@ def main() -> None:
         train_recs, val_recs = [], []
 
     qa_items = [format_qa_record(r) for r in export_records]
+    registry_path = run_dir / "registry.json"
+    if registry_path.exists():
+        # Provenance lives in qa_pairs (metadata) only; it never enters question/answer or memo_sft.
+        registry = json.loads(registry_path.read_text(encoding="utf-8-sig"))
+        for item in qa_items:
+            item["provenance"] = {
+                "generation": registry.get("generation"),
+                "chunks": {c: registry["chunks"][c]["sha256"] for c in item["chunk_ids"] if c in registry.get("chunks", {})},
+                "docs": {d: registry["documents"][d]["path"] for d in item["doc_ids"] if d in registry.get("documents", {})},
+            }
     sft_items = [format_sft_record(r, args.system_prompt) for r in export_records]
     train_sft = [format_sft_record(r, args.system_prompt) for r in train_recs]
     val_sft = [format_sft_record(r, args.system_prompt) for r in val_recs]

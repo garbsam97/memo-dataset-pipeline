@@ -25,6 +25,8 @@ def load_expected_ids(path: Path, id_field: str, min_chunks: int) -> list[str]:
         data = json.loads(text)
         if isinstance(data, dict) and "documents" in data and id_field == "doc_id":
             items = data["documents"]
+        elif isinstance(data, dict) and isinstance(data.get("units"), list):
+            items = data["units"]
         elif isinstance(data, list):
             items = data
         else:

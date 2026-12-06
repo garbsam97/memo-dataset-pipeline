@@ -7,6 +7,8 @@ Schema and invariants: [`../references/schema-and-invariants.md`](../references/
 ## Input
 - Path to `<run_dir>/step3_ver.jsonl` (or `step2_con.jsonl` if Step 3 was skipped) and target `doc_id`
 - `target_language`
+- `question_options` from `requirements.json → questions`
+- Optional: paths to `<run_dir>/.scratch/glossary.json` and `vocabulary.json` (canonical entity names — use the glossary `term` as the target entity name)
 - `output_shard_path` (`<run_dir>/shards/step4/<doc_id>.jsonl`)
 
 ## Procedure
@@ -14,10 +16,11 @@ Schema and invariants: [`../references/schema-and-invariants.md`](../references/
 2. For each entity with ≥ 1 distinguishing fact, generate `step4_entity` pairs (`id: <doc_id>__ent_NNN`, `relation_type: "entity_surfacing"`):
    - **Question**: Describe the entity via its attributes and relationships in `target_language` so the description uniquely identifies the entity while withholding the target entity's name.
    - **Answer**: State the target entity's identity cleanly (with a brief grounding phrase if needed for disambiguation).
-3. Cover both single-fact clues (when one attribute is uniquely identifying) and multi-fact compositional clues (aggregating 2–4 facts across chunks of `doc_id`).
+3. Vary the clue families per entity (`[Extension beyond paper]`, only if `multi_angle`): functional (what it does), structural (what it consists of/depends on), parametric (values/settings), relational (links to other entities). Do not reuse the same fact set for two questions of one entity, and when `reverse_causal` is true include one clue built on an effect or outcome the entity produces.
+4. Cover both single-fact clues (when one attribute is uniquely identifying) and multi-fact compositional clues (aggregating 2–4 facts across chunks of `doc_id`).
 
 ## Stage Rules
-- List **all** supporting `chunk_ids` contributing to each pair (plural array for multi-chunk aggregations), set `doc_ids: [doc_id]`, and set `group_id` to the document's primary (first) `group_id`.
+- List **all** supporting `chunk_ids` contributing to each pair (plural array for multi-chunk aggregations), set `doc_ids: [doc_id]`, and set `group_id` to the document's primary (first) `group_id`, and set `angle: "identity"`, `direction: "reverse"` (the question describes, the answer names).
 - Set `entities` to include the target entity (first element) plus any related named entities referenced in the question.
 - Keep the target entity name strictly out of `question`.
 - If the document has zero salient named entities with distinguishing facts, write an empty file at `output_shard_path`.

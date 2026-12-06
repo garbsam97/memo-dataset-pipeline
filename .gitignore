@@ -1,0 +1,19 @@
+# Local project guidance and reference material
+CLAUDE.md
+docs/
+
+# Claude Code local state and plugin working files
+.claude/
+.remember/
+
+# Pipeline runs (generated data, shards, exports, releases) and per-run working area
+data/
+.scratch/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
